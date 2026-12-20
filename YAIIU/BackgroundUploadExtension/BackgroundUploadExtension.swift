@@ -2,7 +2,6 @@ import CoreLocation
 import CryptoKit
 import ExtensionFoundation
 import MapKit
-import Network
 import Photos
 import UniformTypeIdentifiers
 import os.lock
@@ -22,11 +21,6 @@ final class BackgroundUploadExtensionCore {
     private let cancelledState = OSAllocatedUnfairLock(initialState: false)
     private let settings = SharedSettings.shared
     private let database = BackgroundUploadDatabase.shared
-    private let networkMonitor = NWPathMonitor()
-    private let networkQueue = DispatchQueue(label: "com.yaiiu.background-upload.network")
-    private let pathLock = NSLock()
-    private var currentPath: NWPath?
-    private var hasReceivedInitialPath = false
     private let appGroupID = "group.com.haitrr.yaiiu"
     private lazy var creationRecovery = BackgroundUploadCreationRecovery(
         preferences: UserDefaults(suiteName: appGroupID)
@@ -37,29 +31,7 @@ final class BackgroundUploadExtensionCore {
         cancelledState.withLock { $0 }
     }
     init() {
-        networkMonitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            self.pathLock.lock()
-            self.currentPath = path
-            self.hasReceivedInitialPath = true
-            self.pathLock.unlock()
-        }
-        networkMonitor.start(queue: networkQueue)
         log("Initialized")
-    }
-
-    deinit {
-        networkMonitor.cancel()
-    }
-
-    private func currentNetworkInterface() -> BackgroundUploadNetworkInterface {
-        pathLock.lock()
-        defer { pathLock.unlock() }
-        guard hasReceivedInitialPath else { return .unknown }
-        guard let path = currentPath, path.status == .satisfied else { return .unavailable }
-        if path.usesInterfaceType(.wifi) { return .wifi }
-        if path.usesInterfaceType(.cellular) { return .cellular }
-        return .other
     }
 
     // MARK: - Upload Processing
@@ -125,7 +97,7 @@ final class BackgroundUploadExtensionCore {
         madeProgress = timeStage("cancel") { cancelRedundantJobs() } || madeProgress
         guard !isCancelled else { return .deferred }
 
-        let result = try timeStage("create") { try createNewUploadJobs(interface: currentNetworkInterface()) }
+        let result = try timeStage("create") { try createNewUploadJobs() }
         guard result == .completed else { return result }
 
         // Unacknowledged terminal jobs still consume the job limit; request another
@@ -474,18 +446,13 @@ final class BackgroundUploadExtensionCore {
         case scheduled
     }
 
-    private func createNewUploadJobs(
-        interface: BackgroundUploadNetworkInterface
-    ) throws -> NewUploadJobsResult {
-        let work = BackgroundUploadPolicy.newJobWork(
-            allowCellular: settings.allowCellularBackgroundUpload,
-            interface: interface
-        )
+    // Jobs are created on any network. Nothing wakes this extension when Wi-Fi
+    // returns, so the cellular preference is enforced by each job's request
+    // (allowsCellularAccess): the system holds the upload until Wi-Fi connects.
+    private func createNewUploadJobs() throws -> NewUploadJobsResult {
         let persistentMode = database.loadChangeToken() != nil
 
-        // Recording new photos is local: keep the queue current on any network
-        // so uploads can start as soon as an allowed network returns.
-        if persistentMode && work.recordsChanges {
+        if persistentMode {
             let ingestion = try timeStage("create.ingest") { try ingestPersistentChanges() }
             switch ingestion {
             case .ready:
@@ -497,21 +464,6 @@ final class BackgroundUploadExtensionCore {
             case .cancelled:
                 return .deferred
             }
-        }
-
-        // Only creating jobs needs an allowed network: each job is an upload.
-        guard work.createsJobs else {
-            switch interface {
-            case .unknown:
-                logDebug("Deferring new background upload jobs because network path is unknown")
-            case .cellular:
-                logDebug("Deferring new background upload jobs because cellular data is disabled")
-            case .unavailable:
-                logDebug("Deferring new background upload jobs because network is unavailable")
-            case .wifi, .other:
-                logDebug("Deferring new background upload jobs on this network")
-            }
-            return .remaining
         }
 
         let capacity = uploadJobCapacity()
@@ -624,8 +576,7 @@ final class BackgroundUploadExtensionCore {
             guard !isCancelled,
                   let destination = buildDestination(
                     for: resource,
-                    timezone: timezones[resource.assetLocalIdentifier] ?? TimeZone.current,
-                    purpose: .newJob
+                    timezone: timezones[resource.assetLocalIdentifier] ?? TimeZone.current
                   ) else { return nil }
             return PreparedUploadJob(
                 resource: resource,
@@ -1115,18 +1066,16 @@ final class BackgroundUploadExtensionCore {
         var request = job.destination
         request.url = url
         request.httpMethod = "POST"
-        request.allowsCellularAccess = BackgroundUploadPolicy.allowsCellularAccess(
-            for: .retry,
-            allowCellular: settings.allowCellularBackgroundUpload
-        )
+        // A job held for Wi-Fi can fail and come back here; retrying it over
+        // cellular would spend the data the preference protects.
+        request.allowsCellularAccess = settings.allowCellularBackgroundUpload
         request.setValue("Bearer \(settings.apiKey)", forHTTPHeaderField: "Authorization")
         return request
     }
 
     private func buildDestination(
         for resource: PHAssetResource,
-        timezone: TimeZone,
-        purpose: BackgroundUploadPolicy.RequestPurpose = .retry
+        timezone: TimeZone
     ) -> URLRequest? {
         guard let url = currentUploadURL(), !settings.apiKey.isEmpty else {
             return nil
@@ -1148,10 +1097,7 @@ final class BackgroundUploadExtensionCore {
         fmt.timeZone = timezone
 
         var req = URLRequest(url: url)
-        req.allowsCellularAccess = BackgroundUploadPolicy.allowsCellularAccess(
-            for: purpose,
-            allowCellular: settings.allowCellularBackgroundUpload
-        )
+        req.allowsCellularAccess = settings.allowCellularBackgroundUpload
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(settings.apiKey)", forHTTPHeaderField: "Authorization")

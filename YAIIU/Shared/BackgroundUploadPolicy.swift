@@ -1,7 +1,7 @@
 import Foundation
 import Photos
 
-/// Network state used to decide whether the extension may create new upload jobs.
+/// Network state used to decide whether an upload may start now.
 public enum BackgroundUploadNetworkInterface: Equatable {
     case wifi
     case cellular
@@ -11,7 +11,8 @@ public enum BackgroundUploadNetworkInterface: Equatable {
 }
 
 public enum BackgroundUploadPolicy {
-    /// Existing retry and acknowledgement jobs are not subject to this policy.
+    /// Gates uploads the app starts itself. Background jobs are created on any
+    /// network and held by the system through `URLRequest.allowsCellularAccess`.
     public static func canCreateNewJobs(
         allowCellular: Bool,
         interface: BackgroundUploadNetworkInterface
@@ -23,41 +24,6 @@ public enum BackgroundUploadPolicy {
             return allowCellular
         case .other, .unavailable, .unknown:
             return false
-        }
-    }
-    /// What one extension run may do toward new upload jobs.
-    public struct NewJobWork: Equatable {
-        /// Reading PhotoKit change history into the durable queue is local, so
-        /// it runs on any network and the queue is ready when Wi-Fi returns.
-        public let recordsChanges: Bool
-        /// Discovering resources and creating jobs leads straight to an upload.
-        public let createsJobs: Bool
-    }
-
-    public static func newJobWork(
-        allowCellular: Bool,
-        interface: BackgroundUploadNetworkInterface
-    ) -> NewJobWork {
-        NewJobWork(
-            recordsChanges: true,
-            createsJobs: canCreateNewJobs(allowCellular: allowCellular, interface: interface)
-        )
-    }
-
-    public enum RequestPurpose {
-        case newJob
-        case retry
-    }
-
-    public static func allowsCellularAccess(
-        for purpose: RequestPurpose,
-        allowCellular: Bool
-    ) -> Bool {
-        switch purpose {
-        case .newJob:
-            return allowCellular
-        case .retry:
-            return true
         }
     }
     /// Bound diagnostic retries and keep all copies of a selected asset together.
